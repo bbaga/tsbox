@@ -469,3 +469,27 @@ func TestCacheByteBudget(t *testing.T) {
 		t.Fatal("oversized script accepted into cache")
 	}
 }
+
+// Handlers see the values of the context passed to Execute/Run (e.g. the
+// user your auth middleware stored), plus the principal. Services rely on
+// this to resolve tenants and other user data tsbox doesn't model.
+func TestHandlerContextInheritsCallerValues(t *testing.T) {
+	type tenantKey struct{}
+	reg := NewRegistry()
+	Register(reg, Spec{Name: "whoami", Requires: "me:read"},
+		func(ctx context.Context, in struct{}) (map[string]string, error) {
+			p, _ := PrincipalFrom(ctx)
+			tenant, _ := ctx.Value(tenantKey{}).(string)
+			return map[string]string{"user": p.ID, "tenant": tenant}, nil
+		})
+	sb, err := New(reg, Policy{"user": {"me:read"}}, DefaultConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sb.Close()
+	ctx := context.WithValue(context.Background(), tenantKey{}, "acme")
+	r := sb.Execute(ctx, Principal{ID: "u1", Roles: []string{"user"}}, `return await api.whoami({})`, nil)
+	if string(r.Result) != `{"tenant":"acme","user":"u1"}` {
+		t.Fatalf("%+v", r)
+	}
+}

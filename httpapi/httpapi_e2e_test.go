@@ -227,3 +227,34 @@ func TestNewValidates(t *testing.T) {
 		t.Fatal("nil sandbox accepted")
 	}
 }
+
+// Values your middleware puts in the request context reach registered
+// handlers (the documented way to resolve tenants and similar user data).
+func TestRequestContextReachesHandlers(t *testing.T) {
+	type tenantKey struct{}
+	reg := tsbox.NewRegistry()
+	tsbox.Register(reg, tsbox.Spec{Name: "tenant", Requires: "me:read"},
+		func(ctx context.Context, in struct{}) (string, error) {
+			v, _ := ctx.Value(tenantKey{}).(string)
+			return v, nil
+		})
+	sb, err := tsbox.New(reg, tsbox.Policy{"user": {"me:read"}}, tsbox.DefaultConfig())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { sb.Close() })
+	h, _ := httpapi.New(sb, httpapi.Options{Authenticate: func(r *http.Request) (tsbox.Principal, error) {
+		return tsbox.Principal{ID: "u1", Roles: []string{"user"}}, nil
+	}})
+	mux := http.NewServeMux()
+	h.Mount(mux, "/code")
+	withTenant := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mux.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), tenantKey{}, "acme")))
+	})
+	srv := httptest.NewServer(withTenant)
+	defer srv.Close()
+	c := client{t, srv.URL}
+	if code, body := c.do("POST", "/code/execute", "", `{"code":"return await api.tenant({})"}`); code != 200 || field(t, body, "result") != `"acme"` {
+		t.Fatalf("%d %s", code, body)
+	}
+}
