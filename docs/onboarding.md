@@ -116,7 +116,7 @@ tsbox.Register(reg, tsbox.Spec{Name: "searchRecipes", Doc: "Find recipes by name
 
 Handler rules:
 - **`ctx` is bounded by the run's timeout** and cancelled when the run ends. Pass it to database and HTTP calls.
-- **Who is calling:** `p, _ := tsbox.PrincipalFrom(ctx)`. Use it for per-record checks and audit logs (see [permissions.md](permissions.md#per-record-checks)).
+- **Who is calling:** `p, _ := tsbox.PrincipalFrom(ctx)` gives the caller's ID and roles. `ctx` also carries everything from the context you passed to `Execute`/`Run`, which over HTTP is the request's context. So the user your auth middleware stored, including their tenant, is available too. See [per-record checks](permissions.md#per-record-checks-tenants-ownership-and-other-user-data) for a complete example.
 - **Input is already validated as JSON:** unknown fields and wrong types are rejected before your handler runs. Business rules (ranges, ownership) are still your job.
 - **Returned errors are shown to the script** as rejected promises. Return messages that are safe to show, and don't wrap internal errors that contain secrets or SQL.
 - **Keep credentials in the handler.** If a handler calls a third-party API, it holds the key itself. The script only sees the result.
@@ -369,7 +369,7 @@ A table test over every role × function pair is a cheap way to pin your access 
 
 - [ ] `Authenticate` derives roles from verified identity, never from client-supplied data.
 - [ ] Every function has the narrowest sensible `Requires`. `Policy.Validate` passes (`tsbox.New` checks it).
-- [ ] Handlers check ownership or tenant scope with `PrincipalFrom(ctx)` and validate business rules.
+- [ ] Handlers check ownership or tenant scope using the user from `ctx` (your middleware's value, or a lookup by `PrincipalFrom(ctx).ID`), fail closed when it's missing, and validate business rules.
 - [ ] Handler errors contain no secrets or internals.
 - [ ] Output types expose only fields scripts should see.
 - [ ] `OnResult` logs or meters executions. Destructive handlers write audit logs.

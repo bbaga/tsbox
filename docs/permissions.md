@@ -100,26 +100,88 @@ tsbox.Register(reg, tsbox.Spec{Name: "renameRecipe", Requires: "recipes:update"}
 tsbox.Register(reg, tsbox.Spec{Name: "publishRecipe", Requires: "recipes:publish"}, …)    // separate grant
 ```
 
-### Per-record checks
+### Per-record checks: tenants, ownership and other user data
 
-Ownership and tenant scoping belong in the handler. Use the principal from the context:
+Permissions decide **which functions** a caller can use. Whether a caller may see **a particular record** (their own tenant's orders, their own documents) is up to your handlers.
+
+**tsbox only knows a caller's ID and roles** (`tsbox.Principal{ID, Roles}`). It has no idea what a tenant, organization or account is. That information lives in your service, and handlers get it from the **context**:
+
+- A handler's `ctx` is derived from the context passed to `Execute`/`Run`. Over HTTP, that's the request's context (`r.Context()`).
+- So anything your own authentication middleware stored in the request context, such as the logged-in user with their tenant, is available inside every handler that a script calls.
+- tsbox adds the principal on top (`tsbox.PrincipalFrom(ctx)`) and a deadline, and keeps everything else.
+
+A complete example. Everything except the `tsbox.*` calls is **your service's own code**:
 
 ```go
-tsbox.Register(reg, tsbox.Spec{Name: "getOrder", Requires: "orders:read"},
-	func(ctx context.Context, in struct{ ID string `json:"id"` }) (Order, error) {
-		p, _ := tsbox.PrincipalFrom(ctx)
-		order, err := db.GetOrder(ctx, in.ID)
+// --- Your auth package: the user as your service knows it ---
+type User struct {
+	ID       string
+	TenantID string   // which customer organization the user belongs to
+	Roles    []string // e.g. "viewer", "support"
+}
+
+type userKey struct{}
+
+func withUser(ctx context.Context, u User) context.Context { return context.WithValue(ctx, userKey{}, u) }
+
+func userFrom(ctx context.Context) (User, bool) {
+	u, ok := ctx.Value(userKey{}).(User)
+	return u, ok
+}
+
+// Your existing middleware: verifies the token and stores the user in the request context.
+func authMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		u, err := users.FromToken(r.Context(), r.Header.Get("Authorization"))
 		if err != nil {
-			return Order{}, errors.New("order not found")
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
 		}
-		if order.TenantID != tenantOf(p) && !hasRole(p, "support") {
-			return Order{}, errors.New("order not found") // don't reveal that it exists
-		}
-		return order, nil
+		next.ServeHTTP(w, r.WithContext(withUser(r.Context(), u)))
 	})
+}
+
+// --- Wiring tsbox to it ---
+h, _ := httpapi.New(sb, httpapi.Options{
+	// Map your user to what tsbox needs: an ID and roles.
+	Authenticate: func(r *http.Request) (tsbox.Principal, error) {
+		u, ok := userFrom(r.Context())
+		if !ok {
+			return tsbox.Principal{}, errors.New("unauthenticated")
+		}
+		return tsbox.Principal{ID: u.ID, Roles: u.Roles}, nil
+	},
+})
+mux := http.NewServeMux()
+h.Mount(mux, "/v1/code")
+http.ListenAndServe(":8080", authMiddleware(mux)) // middleware runs before tsbox
+
+// --- A handler scoped to the caller's tenant ---
+func getOrder(ctx context.Context, in struct {
+	ID string `json:"id"`
+}) (Order, error) {
+	u, ok := userFrom(ctx) // the same user your middleware stored
+	if !ok {
+		return Order{}, errors.New("no user in context")
+	}
+	order, err := db.GetOrder(ctx, in.ID)
+	if err != nil {
+		return Order{}, errors.New("order not found")
+	}
+	if order.TenantID != u.TenantID && !slices.Contains(u.Roles, "support") {
+		return Order{}, errors.New("order not found") // don't reveal that it exists
+	}
+	return order, nil
+}
+
+tsbox.Register(reg, tsbox.Spec{Name: "getOrder", Requires: "orders:read", Doc: "Get an order by id."}, getOrder)
 ```
 
-For list or search functions, apply the scope **in the query** (`WHERE tenant_id = ?`) rather than filtering afterwards.
+Notes:
+- **List and search functions** should apply the scope **in the query** (`WHERE tenant_id = $1`) rather than filtering afterwards (see [databases](#databases-and-other-network-services)).
+- **Calling tsbox without HTTP** (`sb.Execute` from a queue consumer or an agent loop): put the user into the context you pass, `sb.Execute(withUser(ctx, u), principal, code, input)`.
+- **If you only have the user ID** (no middleware value), look the tenant up from the principal instead: `p, _ := tsbox.PrincipalFrom(ctx)` and `tenant, err := users.TenantOf(ctx, p.ID)`. Cache it, because a script may call many functions in one run.
+- **Fail closed:** if the user or tenant is missing from the context, return an error rather than unscoped data.
 
 ### Per-argument limits
 
@@ -173,7 +235,7 @@ tsbox.Register(reg, tsbox.Spec{Name: "listOrders", Requires: "orders:read", Doc:
 			`SELECT id, total, created_at FROM orders
 			 WHERE tenant_id = $1 AND customer_id = $2
 			 ORDER BY created_at DESC LIMIT $3`,
-			tenantOf(p), in.CustomerID, min(max(in.Limit, 1), 100))
+			u.TenantID, in.CustomerID, min(max(in.Limit, 1), 100))
 		if err != nil {
 			return nil, errors.New("could not load orders") // don't leak SQL errors
 		}
@@ -214,6 +276,7 @@ Authenticate: func(r *http.Request) (tsbox.Principal, error) {
 },
 ```
 
+- If your middleware already stores a verified user in the request context, map that user instead, as in [per-record checks](#per-record-checks-tenants-ownership-and-other-user-data).
 - **Never accept roles from the request body** or unverified headers.
 - **Keep role names stable** and map your identity provider's groups to them in one place.
 - **A suspended user** should get an error with `StatusCode() int` returning 403, or a principal with no roles.
@@ -261,12 +324,17 @@ func TestAccessMatrix(t *testing.T) {
 }
 ```
 
-Test per-record rules by calling your handlers directly with `tsbox.WithPrincipal`:
+Test per-record rules by calling your handlers directly, with a context built the same way your middleware does. Add `tsbox.WithPrincipal` if the handler also reads the principal:
 
 ```go
-ctx := tsbox.WithPrincipal(context.Background(), tsbox.Principal{ID: "u1", Roles: []string{"viewer"}})
-if _, err := getOrder(ctx, OrderInput{ID: "order-of-another-tenant"}); err == nil {
-	t.Fatal("cross-tenant read allowed")
+func TestGetOrderIsTenantScoped(t *testing.T) {
+	ctx := withUser(context.Background(), User{ID: "u1", TenantID: "acme", Roles: []string{"viewer"}})
+	ctx = tsbox.WithPrincipal(ctx, tsbox.Principal{ID: "u1", Roles: []string{"viewer"}})
+
+	// "o-globex-1" belongs to another tenant in the test database.
+	if _, err := getOrder(ctx, struct{ ID string `json:"id"` }{ID: "o-globex-1"}); err == nil {
+		t.Fatal("cross-tenant read allowed")
+	}
 }
 ```
 
