@@ -1,3 +1,5 @@
+//go:build e2e
+
 package httpapi_test
 
 import (

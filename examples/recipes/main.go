@@ -14,6 +14,7 @@ package main
 import (
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"log"
 	"net/http"
@@ -198,6 +199,9 @@ func authenticate(r *http.Request) (tsbox.Principal, error) {
 }
 
 func main() {
+	addr := flag.String("addr", "127.0.0.1:8080", "listen address")
+	flag.Parse()
+
 	sb, err := tsbox.New(buildRegistry(newStore()), policy, tsbox.DefaultConfig())
 	if err != nil {
 		log.Fatal(err)
@@ -219,8 +223,8 @@ func main() {
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { fmt.Fprintln(w, "ok") })
 	code.Mount(mux, "/v1/code") // any prefix you like
 
-	log.Println("listening on 127.0.0.1:8080")
-	log.Fatal(http.ListenAndServe("127.0.0.1:8080", mux))
+	log.Println("listening on " + *addr)
+	log.Fatal(http.ListenAndServe(*addr, mux))
 }
 
 func firstLine(s string) string {

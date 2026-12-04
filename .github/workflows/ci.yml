@@ -1,0 +1,133 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+      - name: gofmt
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "::error::Files need gofmt:"; echo "$unformatted"; exit 1
+          fi
+      - name: go mod tidy
+        run: go mod tidy -diff
+      - name: go vet (unit + e2e)
+        run: make vet
+      - name: staticcheck (unit + e2e)
+        run: make staticcheck
+      - name: govulncheck
+        run: make vulncheck
+      - name: No binaries in the module
+        run: |
+          found=$(git ls-files | grep -E '\.(wasm|so|dylib|dll|a|o|exe)$' || true)
+          if [ -n "$found" ]; then echo "::error::Binary files are not allowed in the module:"; echo "$found"; exit 1; fi
+
+  unit:
+    name: Unit (Go ${{ matrix.go }}, ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        # Oldest supported (go.mod) and current stable.
+        go: ['1.24.x', 'stable']
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ matrix.go }}
+      - name: Unit tests (no engine needed)
+        run: make test-unit
+
+  engine:
+    name: Engine build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v6
+        with:
+          path: engine/.cache
+          key: engine-deps-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('engine/build.sh') }}
+      - name: Build engine
+        run: make engine
+      - name: Record hash
+        id: hash
+        run: |
+          h=$(make -s engine-hash)
+          echo "sha256=$h" >> "$GITHUB_OUTPUT"
+          echo "### Engine (${{ matrix.os }}): \`$h\`" >> "$GITHUB_STEP_SUMMARY"
+      - name: Pinned hash matches (if pinned)
+        run: |
+          pinned=$(sed -n 's/^const EngineSHA256 = "\([0-9a-f]*\)".*/\1/p' engine.go)
+          if [ -n "$pinned" ] && [ "$pinned" != "${{ steps.hash.outputs.sha256 }}" ]; then
+            echo "::error::engine.go pins $pinned but the build produced ${{ steps.hash.outputs.sha256 }}"; exit 1
+          fi
+      - uses: actions/upload-artifact@v7
+        with:
+          name: tsbox-engine-${{ matrix.os }}
+          path: engine/build/tsbox-engine.wasm
+
+  reproducible:
+    name: Engine is reproducible across build hosts
+    needs: engine
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+      - name: Compare Linux and macOS builds
+        run: |
+          sha256sum tsbox-engine-*/tsbox-engine.wasm
+          [ "$(sha256sum tsbox-engine-*/tsbox-engine.wasm | cut -d' ' -f1 | sort -u | wc -l)" = 1 ] \
+            || { echo "::warning::Engine builds differ between hosts; the Linux build is canonical for releases"; }
+
+  e2e:
+    name: E2E (Go ${{ matrix.go }})
+    needs: [unit, engine]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        go: ['1.24.x', 'stable']
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ matrix.go }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: tsbox-engine-ubuntu-latest
+          path: engine/build
+      - name: End-to-end tests (sandbox, HTTP handler, example service)
+        run: make test-e2e
+      - name: Benchmark smoke run
+        if: matrix.go == 'stable'
+        run: |
+          export TSBOX_ENGINE_PATH=$PWD/engine/build/tsbox-engine.wasm
+          export TSBOX_ENGINE_SHA256=$(sha256sum "$TSBOX_ENGINE_PATH" | cut -d' ' -f1)
+          go test -tags e2e -run '^$' -bench . -benchtime 20x ./...

@@ -1,7 +1,7 @@
 // Package tsbox runs untrusted TypeScript inside a hardened, per-execution
 // sandbox embedded in a Go process, in the spirit of Cloudflare's Code Mode:
-// the model gets one "execute" tool plus TypeScript declarations for an API,
-// and the code it writes can reach that API and nothing else.
+// the caller gets one "execute" entry point plus TypeScript declarations for
+// an API, and the code it writes can reach that API and nothing else.
 //
 // Isolation layers, from the inside out:
 //
@@ -10,16 +10,18 @@
 //     principal's roles grant (others don't exist in the sandbox, and the host
 //     re-checks on every call). Calls cross as JSON; host functions hold
 //     credentials, so guest code never sees them.
-//  2. QuickJS engine: a stack cap; console output is captured into a bounded
-//     buffer.
-//  3. WebAssembly (wazero): QuickJS is compiled to wasm, so the guest can only
-//     touch its own linear memory, whose maximum size is patched into the
-//     module (see withMemoryMax). There are no sockets and no env vars, and
-//     the only filesystem is an empty, read-only directory.
-//  4. Lifecycle: every execution gets a never-used runtime that is destroyed
-//     afterwards (runtimes are pre-created in a pool, never reused), a hard
-//     wall-clock timeout that tears the wasm instance down, call/input/output/
-//     code size caps, and a bound on concurrent executions.
+//  2. The engine (QuickJS-ng compiled to WebAssembly, see engine/): no std/os
+//     modules, no filesystem, network, environment or timers; a JS heap limit,
+//     a stack limit, and an interrupt check that stops scripts cleanly.
+//  3. WebAssembly (wazero): the guest can only touch its own linear memory,
+//     capped by the runtime; the only imports are tsbox's own and WASI with
+//     nothing granted.
+//  4. Lifecycle: every execution gets a never-used engine instance that is
+//     destroyed afterwards (instances are pre-created in a pool, never
+//     reused), a hard wall-clock timeout, call/input/output/code size caps,
+//     and a bound on concurrent executions.
+//
+// The engine module is not part of the Go module: see EnginePath.
 //
 // Scripts are transpiled once and cached by content hash (Prepare), so a
 // script can be run many times with only its `input` changing (Run).
@@ -33,28 +35,35 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	esbuild "github.com/evanw/esbuild/pkg/api"
-	"github.com/fastschema/qjs"
 )
 
 type Config struct {
+	// Engine: exactly where the engine module comes from (see README,
+	// "Installing the engine"). Bytes take precedence over a path; the path
+	// defaults to $TSBOX_ENGINE_PATH. The module is verified against
+	// EngineSHA256 (default: the official build for this tsbox version, or
+	// $TSBOX_ENGINE_SHA256).
+	Engine       []byte
+	EnginePath   string
+	EngineSHA256 string
+
 	Timeout        time.Duration // wall clock per execution, including host calls
-	MemoryLimit    int           // max wasm linear memory per execution (whole QuickJS heap)
-	MaxStackSize   int           // QuickJS stack bytes
+	MemoryLimit    int           // max linear memory per execution (engine + JS heap)
+	MaxStackSize   int           // JS stack bytes (at most 3 MiB)
 	MaxCodeBytes   int
 	MaxInputBytes  int
 	MaxOutputBytes int // cap for console output and for the JSON result, each
 	MaxHostCalls   int // per execution
 	MaxConcurrent  int
-	PoolSize       int // pre-created runtimes kept ready; 0 disables the pool
-	MaxCacheBytes  int // in-memory budget for prepared (transpiled) scripts
+	PoolSize       int              // pre-created engine instances kept ready; 0 disables the pool
+	MaxCacheBytes  int              // in-memory budget for prepared (transpiled) scripts
+	Now            func() time.Time // clock seen by scripts (Date); nil = real time. See FixedClock
 }
 
 func DefaultConfig() Config {
@@ -76,11 +85,10 @@ type Sandbox struct {
 	cfg     Config
 	reg     *Registry
 	policy  Policy
-	jail    string // empty read-only dir: the only "filesystem" the guest sees
-	wasm    []byte // qjs.wasm with the memory maximum applied
+	eng     *engine
 	sem     chan struct{}
 	scripts *lru
-	ready   chan *warmRuntime
+	ready   chan *instance
 	done    chan struct{}
 	wg      sync.WaitGroup
 }
@@ -118,32 +126,31 @@ func New(reg *Registry, policy Policy, cfg Config) (*Sandbox, error) {
 	if err := policy.Validate(reg); err != nil {
 		return nil, err
 	}
-	wasm, err := withMemoryMax(qjsWasm, cfg.MemoryLimit)
-	if err != nil {
-		return nil, fmt.Errorf("patching qjs.wasm: %w", err)
+	if cfg.MemoryLimit < 16<<20 {
+		return nil, fmt.Errorf("tsbox: MemoryLimit must be at least 16 MiB")
 	}
-	jail, err := os.MkdirTemp("", "tsbox-jail-")
+	bin, err := loadEngine(cfg)
 	if err != nil {
 		return nil, err
 	}
-	if err := os.Chmod(jail, 0o500); err != nil {
+	eng, err := newEngine(context.Background(), bin, cfg, preludeSetup)
+	if err != nil {
 		return nil, err
 	}
 	s := &Sandbox{
-		cfg: cfg, reg: reg, policy: policy, jail: jail, wasm: wasm,
+		cfg: cfg, reg: reg, policy: policy, eng: eng,
 		sem:     make(chan struct{}, cfg.MaxConcurrent),
 		scripts: newLRU(cfg.MaxCacheBytes),
-		ready:   make(chan *warmRuntime, max(cfg.PoolSize, 0)),
+		ready:   make(chan *instance, max(cfg.PoolSize, 0)),
 		done:    make(chan struct{}),
 	}
-	// Create one runtime synchronously first: it compiles the QuickJS module
-	// (cached for all later runtimes), and CloseOnContextDone is part of qjs's
-	// process-wide wazero config, fixed by the first qjs.New in the process.
-	w, err := s.newWarmRuntime()
+	// Fail fast if the engine can't start.
+	in, err := eng.newInstance(context.Background())
 	if err != nil {
-		return nil, err
+		eng.close(context.Background())
+		return nil, fmt.Errorf("tsbox: starting engine: %w", err)
 	}
-	w.dispose()
+	in.close()
 	if cfg.PoolSize > 0 {
 		for range 2 { // background refillers
 			s.wg.Add(1)
@@ -158,11 +165,10 @@ func (s *Sandbox) Close() error {
 	s.wg.Wait()
 	for {
 		select {
-		case w := <-s.ready:
-			w.dispose()
+		case in := <-s.ready:
+			in.close()
 		default:
-			_ = os.Chmod(s.jail, 0o700)
-			return os.RemoveAll(s.jail)
+			return s.eng.close(context.Background())
 		}
 	}
 }
@@ -174,40 +180,7 @@ func (s *Sandbox) Declarations(pr Principal) string {
 		"/** JSON input of this run (null if none). Deeply frozen. */\ndeclare const input: any;\n"
 }
 
-// ---- Runtime pool: pre-created, single-use runtimes ----
-
-type warmRuntime struct {
-	rt     *qjs.Runtime
-	cancel context.CancelCauseFunc // closes the wasm instance (also mid-execution)
-	out    *switchWriter
-}
-
-func (s *Sandbox) newWarmRuntime() (*warmRuntime, error) {
-	// The runtime's context is owned by the pool entry; an execution cancels it
-	// on timeout or request cancellation, which makes wazero abort the guest.
-	ctx, cancel := context.WithCancelCause(context.Background())
-	out := &switchWriter{}
-	rt, err := qjs.New(qjs.Option{
-		Context:            ctx,
-		CloseOnContextDone: true,
-		CWD:                s.jail,
-		QuickJSWasmBytes:   s.wasm,
-		MaxStackSize:       s.cfg.MaxStackSize,
-		Stdout:             out,
-		Stderr:             out,
-	})
-	if err != nil {
-		cancel(nil)
-		return nil, err
-	}
-	return &warmRuntime{rt: rt, cancel: cancel, out: out}, nil
-}
-
-func (w *warmRuntime) dispose() {
-	defer func() { _ = recover() }() // Close panics if the module was already torn down
-	w.cancel(nil)
-	w.rt.Close()
-}
+// ---- Instance pool: pre-created, single-use engine instances ----
 
 func (s *Sandbox) refill() {
 	defer s.wg.Done()
@@ -217,28 +190,28 @@ func (s *Sandbox) refill() {
 			return
 		default:
 		}
-		w, err := s.newWarmRuntime()
+		in, err := s.eng.newInstance(context.Background())
 		if err != nil {
 			time.Sleep(100 * time.Millisecond)
 			continue
 		}
 		select {
-		case s.ready <- w:
+		case s.ready <- in:
 		case <-s.done:
-			w.dispose()
+			in.close()
 			return
 		}
 	}
 }
 
-// acquire returns a never-used runtime: from the pool if one is ready,
+// acquire returns a never-used instance: from the pool if one is ready,
 // otherwise created on the spot.
-func (s *Sandbox) acquire() (*warmRuntime, error) {
+func (s *Sandbox) acquire(ctx context.Context) (*instance, error) {
 	select {
-	case w := <-s.ready:
-		return w, nil
+	case in := <-s.ready:
+		return in, nil
 	default:
-		return s.newWarmRuntime()
+		return s.eng.newInstance(ctx)
 	}
 }
 
@@ -281,10 +254,10 @@ func (s *Sandbox) Execute(ctx context.Context, pr Principal, code string, input 
 }
 
 // Run executes a prepared script as pr with the given JSON input, available
-// to the script as the global `input`. The script body may use top-level
-// `await` and `return`s a JSON-serializable result. Only functions pr's roles
-// grant are callable. Permissions are applied per run, so one cached script
-// can safely be shared by principals with different roles.
+// to the script as the global `input`. The script body may use `await` and
+// `return`s a JSON-serializable result. Only functions pr's roles grant are
+// callable. Permissions are applied per run, so one cached script can safely
+// be shared by principals with different roles.
 func (s *Sandbox) Run(ctx context.Context, pr Principal, scriptID string, input json.RawMessage) (res Result) {
 	start := time.Now()
 	res.ScriptID = scriptID
@@ -318,84 +291,49 @@ func (s *Sandbox) Run(ctx context.Context, pr Principal, scriptID string, input 
 
 	ctx, cancel := context.WithTimeout(ctx, s.cfg.Timeout)
 	defer cancel()
-	ctx = context.WithValue(ctx, principalKey{}, pr)
+	ctx = WithPrincipal(ctx, pr)
 	perms := s.policy.Resolve(pr)
-	allowed := s.reg.allowed(perms)
 
-	w, err := s.acquire()
-	if err != nil {
-		res.Error = "creating runtime: " + err.Error()
-		return res
-	}
-	// Single use: always destroyed afterwards, in the background.
-	defer func() { go w.dispose() }()
-	// Timeout or caller cancellation kills the wasm instance immediately.
-	stop := context.AfterFunc(ctx, func() { w.cancel(context.Cause(ctx)) })
-	defer stop()
-
-	var logs bytes.Buffer
-	w.out.set(&limitedWriter{buf: &logs, max: s.cfg.MaxOutputBytes})
-	var calls atomic.Int32
-	defer func() {
-		w.out.set(nil)
-		res.Logs = logs.String()
-		res.HostCalls = int(calls.Load())
-		if r := recover(); r != nil { // qjs panics if wazero closes the module mid-call
-			res.Result = nil
-			res.Error = classify(ctx, fmt.Errorf("%v", r))
-		}
-	}()
-
-	jsctx := w.rt.Context()
-
-	// Single private bridge function; the prelude captures it in a closure and
-	// deletes the global so user code can only go through `api`.
-	jsctx.SetAsyncFunc("__host", func(this *qjs.This) {
-		p := this.Promise()
-		reject := func(msg string) { _ = p.Reject(this.Context().NewError(errors.New(msg))) }
-		args := this.Args()
-		if len(args) != 2 {
-			reject("bad host call")
-			return
-		}
-		name, input := args[0].String(), args[1].String()
-		if int(calls.Add(1)) > s.cfg.MaxHostCalls {
-			reject(fmt.Sprintf("host call limit (%d) exceeded", s.cfg.MaxHostCalls))
-			return
-		}
-		fn, ok := s.reg.funcs[name]
-		if !ok || !perms.Has(fn.Requires) { // re-check: never trust the guest-side api object
-			reject("permission denied: " + name)
-			return
-		}
-		out, err := fn.call(ctx, []byte(input))
-		if err != nil {
-			reject(err.Error())
-			return
-		}
-		_ = p.Resolve(this.Context().NewString(string(out)))
-	})
-	jsctx.Global().SetPropertyStr("__input", jsctx.NewString(string(input)))
-
-	if v, err := jsctx.Eval("prelude.js", qjs.Code(prelude(allowed))); err != nil {
-		res.Error = "prelude: " + err.Error()
-		return res
-	} else {
-		v.Free()
-	}
-
-	v, err := jsctx.Eval("script.js", qjs.Code(js), qjs.FlagAsync())
+	in, err := s.acquire(ctx)
 	if err != nil {
 		res.Error = classify(ctx, err)
 		return res
 	}
-	defer v.Free()
+	defer func() { go in.close() }() // single use; destroyed in the background
 
-	// Serialized inside the guest by the prelude's captured JSON.stringify:
-	// qjs v0.0.6's Value.JSONStringify corrupts short strings, String() doesn't.
-	out := "null"
-	if v.IsString() {
-		out = v.String()
+	var logs bytes.Buffer
+	var calls atomic.Int32
+	st := &runState{
+		ctx:  ctx,
+		logs: &limitedWriter{buf: &logs, max: s.cfg.MaxOutputBytes},
+		call: func(ctx context.Context, name string, payload []byte) ([]byte, error) {
+			if int(calls.Add(1)) > s.cfg.MaxHostCalls {
+				return nil, fmt.Errorf("host call limit (%d) exceeded", s.cfg.MaxHostCalls)
+			}
+			fn, ok := s.reg.funcs[name]
+			if !ok || !perms.Has(fn.Requires) { // re-check: never trust the guest-side api object
+				return nil, errors.New("permission denied: " + name)
+			}
+			return fn.call(ctx, payload)
+		},
+	}
+	defer func() {
+		res.Logs = logs.String()
+		res.HostCalls = int(calls.Load())
+	}()
+
+	if _, scriptErr, err := in.evalJS(ctx, st, preludeRun(s.reg.allowed(perms), input)); err != nil || scriptErr != "" {
+		res.Error = classify(ctx, fmt.Errorf("prelude: %v%s", err, scriptErr))
+		return res
+	}
+	out, scriptErr, err := in.evalJS(ctx, st, js)
+	switch {
+	case err != nil:
+		res.Error = classify(ctx, err)
+		return res
+	case scriptErr != "":
+		res.Error = classify(ctx, errors.New(scriptErr))
+		return res
 	}
 	if !json.Valid([]byte(out)) {
 		res.Error = "result is not JSON-serializable"
@@ -422,13 +360,13 @@ func classify(ctx context.Context, err error) string {
 func ms(d time.Duration) float64 { return float64(d.Microseconds()) / 1000 }
 
 // transpile strips TypeScript types (no type-checking) and wraps the body in
-// an async function so top-level await and return work. Static imports are a
-// syntax error inside the wrapper, which is intended.
+// an async function handed to the prelude's __run, so `await` and `return`
+// work. Static imports are a syntax error inside the wrapper, which is
+// intended.
 func transpile(code string) (string, error) {
-	wrapped := "__serialize(await (async () => {" + code + "\n})());"
+	wrapped := "__run(async () => {" + code + "\n});"
 	r := esbuild.Transform(wrapped, esbuild.TransformOptions{
 		Loader:     esbuild.LoaderTS,
-		Format:     esbuild.FormatESModule, // permits the top-level await above
 		Target:     esbuild.ES2022,
 		Sourcefile: "script.ts",
 	})
@@ -446,19 +384,32 @@ func transpile(code string) (string, error) {
 	return string(r.Code), nil
 }
 
-func prelude(names []string) string {
-	j, _ := json.Marshal(names)
-	return `(() => {
+// preludeSetup runs once in every new engine instance, when it is created
+// (in the background, for pooled instances). It captures the engine's private
+// __host/__log bridges in closures and removes them, defines the frozen
+// globals every run needs (console, __run), and leaves a one-shot __setup
+// that installs the per-run globals.
+const preludeSetup = `(() => {
   "use strict";
-  const host = globalThis.__host;
+  const host = globalThis.__host, log = globalThis.__log;
   delete globalThis.__host;
+  delete globalThis.__log;
   // Captured now so user code can't tamper with them later.
-  const stringify = JSON.stringify, parse = JSON.parse;
+  const stringify = JSON.stringify, parse = JSON.parse, toString = String;
   const freeze = Object.freeze, isFrozen = Object.isFrozen, values = Object.values;
-  const lock = (name, value) => Object.defineProperty(globalThis, name, {
+  const defineProperty = Object.defineProperty, create = Object.create;
+  const lock = (name, value) => defineProperty(globalThis, name, {
     value, writable: false, configurable: false, enumerable: false,
   });
-  lock("__serialize", (v) => stringify(v === undefined ? null : v));
+
+  const fmt = (v) => {
+    if (typeof v === "string") return v;
+    try { const s = stringify(v); return s === undefined ? toString(v) : s; } catch { return toString(v); }
+  };
+  const out = (...args) => log(args.map(fmt).join(" "));
+  lock("console", freeze({ log: out, info: out, warn: out, error: out, debug: out }));
+
+  lock("__run", (fn) => fn().then((v) => stringify(v === undefined ? null : v)));
 
   const deepFreeze = (o) => {
     if (o !== null && typeof o === "object" && !isFrozen(o)) {
@@ -467,38 +418,31 @@ func prelude(names []string) string {
     }
     return o;
   };
-  const rawInput = globalThis.__input;
-  delete globalThis.__input;
-  lock("input", deepFreeze(parse(rawInput)));
 
-  const api = Object.create(null);
-  for (const name of ` + string(j) + `) {
-    api[name] = (input) => host(name, stringify(input === undefined ? null : input)).then((r) => parse(r));
-  }
-  lock("api", freeze(api));
+  // One-shot: called by preludeRun right before the user's script, then gone.
+  defineProperty(globalThis, "__setup", {
+    configurable: true, enumerable: false,
+    value: (names, rawInput) => {
+      delete globalThis.__setup;
+      lock("input", deepFreeze(parse(rawInput)));
+      const api = create(null);
+      for (const name of names) {
+        api[name] = async (arg) => parse(host(name, stringify(arg === undefined ? null : arg)));
+      }
+      lock("api", freeze(api));
+    },
+  });
 })();`
-}
 
-// switchWriter lets a pre-created runtime's stdout be pointed at the current
-// execution's log buffer.
-type switchWriter struct {
-	mu sync.Mutex
-	w  io.Writer
-}
-
-func (s *switchWriter) set(w io.Writer) {
-	s.mu.Lock()
-	s.w = w
-	s.mu.Unlock()
-}
-
-func (s *switchWriter) Write(p []byte) (int, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.w == nil {
-		return len(p), nil
+// preludeRun installs this run's globals: the permitted api functions and
+// the input (embedded as a JSON string literal, then parsed; never as code).
+func preludeRun(names []string, input json.RawMessage) string {
+	if names == nil {
+		names = []string{} // marshal as [], not null
 	}
-	return s.w.Write(p)
+	j, _ := json.Marshal(names)
+	in, _ := json.Marshal(string(input))
+	return "__setup(" + string(j) + ", " + string(in) + ");"
 }
 
 type limitedWriter struct {

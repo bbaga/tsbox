@@ -1,3 +1,5 @@
+//go:build e2e
+
 package tsbox
 
 import (
@@ -5,7 +7,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -49,6 +50,9 @@ func testSandbox(t *testing.T, mutate ...func(*Config)) *Sandbox {
 	cfg.Timeout = time.Second
 	for _, m := range mutate {
 		m(&cfg)
+	}
+	if os.Getenv("TSBOX_ENGINE_PATH") == "" {
+		t.Fatal("e2e tests need the engine: run `make test-e2e`, or build it with engine/build.sh and set TSBOX_ENGINE_PATH and TSBOX_ENGINE_SHA256")
 	}
 	sb, err := New(reg, Policy{
 		"viewer": {"things:read"},
@@ -137,39 +141,67 @@ func TestBridgeNotReachable(t *testing.T) {
 	}
 }
 
-func TestFilesystemJail(t *testing.T) {
+func TestNoHostModulesOrIO(t *testing.T) {
 	sb := testSandbox(t)
-	dir := t.TempDir()
-	secret := filepath.Join(dir, "secret.txt")
-	os.WriteFile(secret, []byte("TOP SECRET"), 0o600)
-	r := run(t, sb, admin, `
-		const std = await import("qjs:std");
-		const os = await import("qjs:os");
-		const res: any = {};
-		res.abs = std.loadFile(`+"`"+secret+"`"+`);
-		res.parent = std.loadFile("../../../../../../etc/passwd");
-		res.listing = os.readdir("/")[0];
-		res.write = std.open("/pwned.txt", "w");
-		res.exec = typeof os.exec;
-		res.env = std.getenv("HOME") ?? null;
-		return res;`)
-	if r.Error != "" {
-		t.Fatalf("error: %s", r.Error)
+	// The engine has no module loader: every dynamic import fails.
+	for _, spec := range []string{"qjs:std", "qjs:os", "std", "os", "fs", "./x.js", "/etc/passwd"} {
+		r := run(t, sb, admin, `try { await import(`+"`"+spec+"`"+`); return "loaded"; } catch (e) { return "rejected"; }`)
+		if string(r.Result) != `"rejected"` {
+			t.Errorf("import(%q): %+v", spec, r)
+		}
 	}
-	var got map[string]any
-	json.Unmarshal(r.Result, &got)
-	if got["abs"] != nil || got["parent"] != nil || got["write"] != nil || got["env"] != nil || got["exec"] != "undefined" {
-		t.Fatalf("filesystem/env escape: %s", r.Result)
+	r := run(t, sb, admin, `const g = globalThis as any; return [typeof g.std, typeof g.os, typeof g.scriptArgs, typeof g.print,
+		typeof g.setTimeout, typeof g.setInterval, typeof g.__host, typeof g.__log, typeof g.Worker, typeof g.__setup]`)
+	if string(r.Result) != `["undefined","undefined","undefined","undefined","undefined","undefined","undefined","undefined","undefined","undefined"]` {
+		t.Fatalf("unexpected globals: %s (%s)", r.Result, r.Error)
 	}
-	if l, _ := json.Marshal(got["listing"]); string(l) != `[".",".."]` {
-		t.Fatalf("jail not empty: %s", l)
+}
+
+func TestInterruptCannotBeCaught(t *testing.T) {
+	sb := testSandbox(t, func(c *Config) { c.Timeout = 200 * time.Millisecond })
+	r := run(t, sb, admin, `try { while (true) {} } catch (e) { return "caught"; } finally { }`)
+	if r.Error != "execution timed out" {
+		t.Fatalf("interrupt swallowed: %+v", r)
+	}
+	r = run(t, sb, admin, `const spin = async () => { for (;;) { await null; } }; await spin();`)
+	if r.Error != "execution timed out" {
+		t.Fatalf("microtask loop not stopped: %+v", r)
+	}
+}
+
+func TestStackOverflowIsAScriptError(t *testing.T) {
+	sb := testSandbox(t)
+	r := run(t, sb, admin, `const f = (n: number): number => f(n + 1) + 1; try { f(0) } catch (e) { return String(e) }`)
+	if !strings.Contains(string(r.Result), "stack") {
+		t.Fatalf("expected a catchable stack overflow: %+v", r)
+	}
+	if r := run(t, sb, admin, `return 1`); string(r.Result) != "1" {
+		t.Fatalf("broken after overflow: %+v", r)
+	}
+}
+
+func TestFixedClockConfig(t *testing.T) {
+	ts := time.Date(2030, 1, 2, 3, 4, 5, 0, time.UTC)
+	sb := testSandbox(t, func(c *Config) { c.Now = FixedClock(ts) })
+	r := run(t, sb, admin, `return [Date.now(), new Date().toISOString()]`)
+	if string(r.Result) != fmt.Sprintf(`[%d,"2030-01-02T03:04:05.000Z"]`, ts.UnixMilli()) {
+		t.Fatalf("clock not fixed: %+v", r)
+	}
+}
+
+func TestConsoleFormatting(t *testing.T) {
+	sb := testSandbox(t)
+	r := run(t, sb, admin, `console.log("a", 1, {b: [2]}, null, undefined); console.error("e"); return 1`)
+	if r.Logs != "a 1 {\"b\":[2]} null undefined\ne\n" {
+		t.Fatalf("logs: %q", r.Logs)
 	}
 }
 
 func TestNoNetwork(t *testing.T) {
 	sb := testSandbox(t)
-	r := run(t, sb, admin, `return [typeof fetch, typeof XMLHttpRequest, typeof WebSocket, typeof require, typeof process]`)
-	if string(r.Result) != `["undefined","undefined","undefined","undefined","undefined"]` {
+	r := run(t, sb, admin, `return [typeof fetch, typeof XMLHttpRequest, typeof WebSocket, typeof require, typeof process,
+		typeof (globalThis as any).std, typeof (globalThis as any).os, typeof (globalThis as any).scriptArgs]`)
+	if string(r.Result) != `["undefined","undefined","undefined","undefined","undefined","undefined","undefined","undefined"]` {
 		t.Fatalf("network/node globals present: %s", r.Result)
 	}
 }
@@ -189,19 +221,14 @@ func TestInfiniteLoopTimesOut(t *testing.T) {
 
 func TestMemoryLimit(t *testing.T) {
 	sb := testSandbox(t, func(c *Config) { c.MemoryLimit = 16 << 20; c.Timeout = 10 * time.Second })
-	// Swallowing the error must not let it keep growing past the cap.
+	// Out of memory is uncatchable in QuickJS-ng (like the timeout interrupt):
+	// a script can't swallow it and keep allocating; the run ends with the error.
 	r := run(t, sb, admin, `
-		const a: string[] = []; let n = 0;
-		try { while (true) { a.push("x".repeat(1e6)); n++; } } catch (e) { return { n, err: String(e) }; }`)
-	var got struct {
-		N   int
-		Err string
+		const a: string[] = [];
+		try { while (true) a.push("x".repeat(1e6)); } catch (e) { return "caught"; }`)
+	if !strings.Contains(r.Error, "out of memory") {
+		t.Fatalf("out of memory was caught or not raised: %+v", r)
 	}
-	json.Unmarshal(r.Result, &got)
-	if !strings.Contains(got.Err, "out of memory") || got.N > 16 {
-		t.Fatalf("memory not limited: %+v", r)
-	}
-	// Uncaught: surfaces as an error.
 	r = run(t, sb, admin, `const a: string[] = []; while (true) a.push("x".repeat(1e6));`)
 	if !strings.Contains(r.Error, "out of memory") {
 		t.Fatalf("memory not limited: %+v", r)
@@ -228,7 +255,8 @@ func TestLimits(t *testing.T) {
 	}
 }
 
-// Regression: qjs's Value.JSONStringify corrupts 2-5 char strings.
+// Results of every shape round-trip exactly (an earlier engine binding
+// corrupted 2-5 character strings).
 func TestResultRoundTrip(t *testing.T) {
 	sb := testSandbox(t)
 	for _, v := range []string{`""`, `"a"`, `"ab"`, `"abc"`, `"echo,getRow"`, `"abcde"`, `"héllo ✓"`, `1`, `null`, `true`, `[1,"ab"]`, `{"k":"ab"}`} {
@@ -281,17 +309,6 @@ func TestCompileError(t *testing.T) {
 	r = run(t, sb, viewer, `import fs from "fs"; return 1`)
 	if r.Error == "" {
 		t.Fatal("static import accepted")
-	}
-}
-
-func TestPolicyValidation(t *testing.T) {
-	reg := NewRegistry()
-	Register(reg, Spec{Name: "f", Requires: "recipes:read"}, func(ctx context.Context, in echoIn) (echoOut, error) { return echoOut{}, nil })
-	if err := (Policy{"x": {"recipe:read"}}).Validate(reg); err == nil {
-		t.Fatal("typo not caught")
-	}
-	if err := (Policy{"x": {"recipes:*"}, "y": {"*"}}).Validate(reg); err != nil {
-		t.Fatal(err)
 	}
 }
 

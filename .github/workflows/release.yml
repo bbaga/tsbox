@@ -1,0 +1,38 @@
+name: Release
+
+# Push a tag like v0.2.0 to publish a release with the engine attached.
+# The engine's sha256 must already be pinned in engine.go (EngineSHA256),
+# so every tagged version of the Go module verifies exactly this file.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build engine
+        run: make engine
+      - name: Check pinned hash
+        run: |
+          built=$(make -s engine-hash)
+          pinned=$(sed -n 's/^const EngineSHA256 = "\([0-9a-f]*\)".*/\1/p' engine.go)
+          if [ "$built" != "$pinned" ]; then
+            echo "::error::engine.go pins '$pinned' but this build is $built. Update EngineSHA256 before tagging."; exit 1
+          fi
+      - name: Prepare assets
+        run: |
+          cp engine/build/tsbox-engine.wasm tsbox-engine.wasm
+          sha256sum tsbox-engine.wasm > tsbox-engine.wasm.sha256
+          cat tsbox-engine.wasm.sha256
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" tsbox-engine.wasm tsbox-engine.wasm.sha256 \
+            --title "$GITHUB_REF_NAME" --generate-notes --verify-tag
