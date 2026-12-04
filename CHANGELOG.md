@@ -15,6 +15,7 @@ All notable changes to this project are documented here. The format follows [Kee
 - `Config.Engine`, `Config.EnginePath`, `Config.EngineSHA256`, the `TSBOX_ENGINE_PATH` / `TSBOX_ENGINE_SHA256` environment variables, and the `EngineVersion` / `EngineSHA256` constants.
 - `Config.Now` and `FixedClock` for a deterministic `Date`.
 - `WithPrincipal`, for unit-testing handlers with a caller in the context.
+- `Config.MaxAbandoned` and `Sandbox.Stats()`: runs stuck in handlers that didn't return by the deadline are counted per function, and new runs fail fast with `sandbox overloaded` once `MaxAbandoned` are stuck. `GET /stats` serves the full `Stats`.
 - `console.info`, `warn`, `error` and `debug` (all captured into `logs`).
 - `engine/` sources, `make engine`, `make engine-hash`, and CI that builds the engine on Linux and macOS, compares the hashes, and checks the pinned hash. A release workflow attaches the engine to GitHub releases.
 - Docs: [script reference](docs/scripting.md), [engine internals](docs/engine.md), [comparison with Cloudflare](docs/comparison.md), and a [docs index](docs/README.md).
@@ -23,6 +24,7 @@ All notable changes to this project are documented here. The format follows [Kee
 - Dependency on `github.com/fastschema/qjs`, the vendored `qjs.wasm`, and the memory-section patching that worked around it.
 
 ### Fixed
+- **A handler that ignores its context no longer holds a run past its timeout.** Runs now return `execution timed out (handler X did not return in time; it may still complete)` at the deadline and free their concurrency slot. Previously a hanging handler kept the run and its `MaxConcurrent` slot until it returned, and enough of them stalled the whole sandbox. No new API calls start after the deadline.
 - The array-of-union TypeScript rendering: `[]*T` is now `(T | null)[]`.
 - A run for a principal with no permitted functions no longer fails in the prelude.
 

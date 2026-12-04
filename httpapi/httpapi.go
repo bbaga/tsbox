@@ -7,7 +7,7 @@
 //	POST /execute             {"code", "input"?} -> tsbox.Result  (one request, on demand)
 //	POST /scripts             {"code"} -> {"scriptId"}            (register once...)
 //	POST /scripts/{id}/run    {"input"?} -> tsbox.Result          (...run many times)
-//	GET  /stats               cache statistics
+//	GET  /stats               cache and abandoned-run statistics (tsbox.Stats)
 //
 // Script failures (exceptions, timeouts, permission errors) are reported in
 // the Result's "error" field with status 200: the request itself succeeded.
@@ -162,8 +162,7 @@ func (h *Handler) run(w http.ResponseWriter, r *http.Request, p tsbox.Principal)
 }
 
 func (h *Handler) stats(w http.ResponseWriter, r *http.Request, p tsbox.Principal) {
-	n, b := h.sb.CacheStats()
-	writeJSON(w, http.StatusOK, map[string]int{"cachedScripts": n, "cacheBytes": b})
+	writeJSON(w, http.StatusOK, h.sb.Stats())
 }
 
 func (h *Handler) result(w http.ResponseWriter, r *http.Request, p tsbox.Principal, res tsbox.Result) {

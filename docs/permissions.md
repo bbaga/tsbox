@@ -254,6 +254,7 @@ The script can only choose **which** registered operation to call and with **whi
 ### High-risk operations
 
 - Give them a **separate permission** that only a few roles have (`billing:refund`, not `billing:*` for everyone).
+- **Make them idempotent.** If a run times out while the handler is still working, the caller sees `execution timed out`, but the operation may still complete. A retry must not apply it twice. Use a request ID, or check-then-write in one transaction.
 - **Write audit logs** inside the handler using `PrincipalFrom(ctx)`. They record every call, even from deep inside a script.
 - **Require extra confirmation** where it matters. For example, make the function take a `confirmationToken` that your UI gets from the user, and check it in the handler.
 - **Limit blast radius:** `Config.MaxHostCalls` caps calls per run (default 100), and per-user rate limits in front of the endpoints cap runs.

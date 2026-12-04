@@ -115,7 +115,8 @@ tsbox.Register(reg, tsbox.Spec{Name: "searchRecipes", Doc: "Find recipes by name
 ```
 
 Handler rules:
-- **`ctx` is bounded by the run's timeout** and cancelled when the run ends. Pass it to database and HTTP calls.
+- **Respect `ctx`.** It carries the run's deadline and is cancelled when the run ends. Pass it to every database and HTTP call (`pool.Query(ctx, …)`, `http.NewRequestWithContext(ctx, …)`), and give dependencies that don't take a context their own timeouts (`http.Client{Timeout: …}`, Postgres `statement_timeout`). Go can't stop a handler that ignores `ctx`. If it's still running at the deadline, the caller gets `execution timed out` anyway, and the run is counted as **abandoned** until the handler returns (see `MaxAbandoned` under [Tuning](#12-tuning)).
+- **A timeout doesn't undo side effects.** A handler that was still writing at the deadline may finish its write after the caller was told the run timed out. Make write handlers **idempotent** (for example with a client-supplied request ID), so a retried script doesn't apply the change twice.
 - **Who is calling:** `p, _ := tsbox.PrincipalFrom(ctx)` gives the caller's ID and roles. `ctx` also carries everything from the context you passed to `Execute`/`Run`, which over HTTP is the request's context. So the user your auth middleware stored, including their tenant, is available too. See [per-record checks](permissions.md#per-record-checks-tenants-ownership-and-other-user-data) for a complete example.
 - **Input is already validated as JSON:** unknown fields and wrong types are rejected before your handler runs. Business rules (ranges, ownership) are still your job.
 - **Returned errors are shown to the script** as rejected promises. Return messages that are safe to show, and don't wrap internal errors that contain secrets or SQL.
@@ -207,7 +208,7 @@ Routes created under the prefix:
 | `POST /execute` | Run code once: `{"code": "...", "input": <any JSON>}` |
 | `POST /scripts` | Register code: `{"code": "..."}` → `{"scriptId": "..."}` |
 | `POST /scripts/{id}/run` | Run registered code: `{"input": <any JSON>}` |
-| `GET /stats` | Cache statistics |
+| `GET /stats` | Cache size and abandoned-run counts |
 
 `httpapi.Options{DisableScripts: true}` exposes only `/execute` and `/api.d.ts`.
 
@@ -322,6 +323,8 @@ OnResult: func(r *http.Request, p tsbox.Principal, res tsbox.Result) {
 },
 ```
 
+Export `sb.Stats()` periodically, or scrape `GET /stats`. `abandonedRuns` above zero means a handler ignored its context and is still running after its run timed out. `abandonedByFunction` names it.
+
 For destructive operations, also log inside the handler using `tsbox.PrincipalFrom(ctx)`. That gives an audit trail even when the call happens deep inside a script.
 
 ## 12. Tuning
@@ -331,6 +334,7 @@ Start from `tsbox.DefaultConfig()` and adjust:
 | Field | Default | When to change |
 |---|---|---|
 | `Timeout` | 5s | Lower it for interactive use. Raise it if handlers are slow (it includes their time) |
+| `MaxAbandoned` | = `MaxConcurrent` | Runs that may be stuck in handlers ignoring `ctx` before new runs fail fast with `sandbox overloaded`. Rarely needs changing: fix the handler instead |
 | `MemoryLimit` | 64 MiB | Raise it if scripts handle large datasets |
 | `MaxConcurrent` | 16 | Roughly the CPU cores you're willing to spend. Extra runs wait |
 | `PoolSize` | 8 | Raise it for spiky traffic. Each idle instance holds about 4–5 MB |
@@ -341,7 +345,7 @@ Start from `tsbox.DefaultConfig()` and adjust:
 | `Now` | real time | Set `tsbox.FixedClock(t)` for deterministic `Date` (and `Math.random`), for example in tests or replays |
 | `Engine` / `EnginePath` / `EngineSHA256` | `$TSBOX_ENGINE_PATH` / `$TSBOX_ENGINE_SHA256` / the official hash | Where the engine comes from and which hash to trust (see the README's [Installing the engine](../README.md#installing-the-engine)) |
 
-Worst-case memory ≈ `MaxCacheBytes + (PoolSize + MaxConcurrent) × MemoryLimit`.
+Worst-case memory ≈ `MaxCacheBytes + (PoolSize + MaxConcurrent + MaxAbandoned) × MemoryLimit`, plus whatever stuck handlers hold.
 
 ## 13. Testing your integration
 
@@ -373,6 +377,9 @@ A table test over every role × function pair is a cheap way to pin your access 
 - [ ] Handler errors contain no secrets or internals.
 - [ ] Output types expose only fields scripts should see.
 - [ ] `OnResult` logs or meters executions. Destructive handlers write audit logs.
+- [ ] Every handler passes `ctx` to its I/O, and dependencies without context support have their own timeouts.
+- [ ] Write handlers are idempotent: a timed-out run's write may still complete.
+- [ ] `sb.Stats()` (or `GET /stats`) is exported to your metrics, with an alert on `abandonedRuns > 0`.
 - [ ] Rate limiting per user sits in front of the endpoints.
 - [ ] For untrusted, internet-facing use, the service runs in its own container or VM with seccomp or gVisor and restricted outbound network (see [design.md](design.md#threat-model)).
 - [ ] The engine file comes from the release matching your tsbox version (or your own build, with `EngineSHA256` set).
@@ -385,6 +392,8 @@ A table test over every role × function pair is a cheap way to pin your access 
 | `TypeError: not a function` when calling `api.x` | `x` doesn't exist **for this caller**: either it isn't registered or the caller's roles don't grant its permission. Check `GET /api.d.ts` as that user |
 | `invalid input for x: json: unknown field "…"` | The script passed a field your input struct doesn't have. Check the declarations |
 | `execution timed out` | The script or its handlers exceeded `Timeout`. Check handler latency |
+| `execution timed out (handler X did not return in time; it may still complete)` | Handler `X` ignored `ctx` and was still running at the deadline. Pass `ctx` to its I/O and add timeouts to its dependencies |
+| `sandbox overloaded: N handler calls haven't returned … (X: N)` | `MaxAbandoned` runs are stuck in handler `X`. New runs are refused until it returns. Fix that handler (see the rows above), and check `Stats().AbandonedByFunction` |
 | `InternalError: out of memory` | The script exceeded `MemoryLimit`. It can't be caught by the script |
 | `host call limit (100) exceeded` | The script calls the API in a large loop. Add a batch function, or raise `MaxHostCalls` |
 | `compile error: line …` | TypeScript syntax error. Line numbers match the script. (Runtime stack traces refer to the transpiled script) |

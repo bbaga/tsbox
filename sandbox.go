@@ -35,6 +35,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -61,9 +62,15 @@ type Config struct {
 	MaxOutputBytes int // cap for console output and for the JSON result, each
 	MaxHostCalls   int // per execution
 	MaxConcurrent  int
-	PoolSize       int              // pre-created engine instances kept ready; 0 disables the pool
-	MaxCacheBytes  int              // in-memory budget for prepared (transpiled) scripts
-	Now            func() time.Time // clock seen by scripts (Date); nil = real time. See FixedClock
+	// MaxAbandoned bounds runs whose deadline passed while a registered
+	// handler was still running (Go can't stop a handler that ignores ctx).
+	// Such runs return "execution timed out" at the deadline and free their
+	// MaxConcurrent slot; while this many are still stuck, new runs fail fast
+	// with "sandbox overloaded". 0 means MaxConcurrent.
+	MaxAbandoned  int
+	PoolSize      int              // pre-created engine instances kept ready; 0 disables the pool
+	MaxCacheBytes int              // in-memory budget for prepared (transpiled) scripts
+	Now           func() time.Time // clock seen by scripts (Date); nil = real time. See FixedClock
 }
 
 func DefaultConfig() Config {
@@ -91,6 +98,28 @@ type Sandbox struct {
 	ready   chan *instance
 	done    chan struct{}
 	wg      sync.WaitGroup
+
+	abandonedMu    sync.Mutex
+	abandoned      map[string]int // stuck runs by the handler they're stuck in
+	abandonedNow   int
+	abandonedTotal int
+}
+
+// abandonGrace is how long Run waits after the deadline before abandoning a
+// run. Scripts in pure JS stop within milliseconds via the engine's
+// interrupt; only runs stuck inside a Go handler outlast it.
+const abandonGrace = 50 * time.Millisecond
+
+// Stats is a snapshot of a sandbox's state, for metrics and health checks.
+type Stats struct {
+	CachedScripts int `json:"cachedScripts"`
+	CacheBytes    int `json:"cacheBytes"`
+	// Abandoned is the number of runs that timed out while a handler kept
+	// running and whose handler hasn't returned yet. Non-zero means a
+	// handler ignores its context; AbandonedByFunction says which.
+	Abandoned           int            `json:"abandonedRuns"`
+	AbandonedByFunction map[string]int `json:"abandonedByFunction,omitempty"`
+	AbandonedTotal      int            `json:"abandonedRunsTotal"`
 }
 
 // Result of one execution. Script failures (exceptions, timeouts, permission
@@ -139,10 +168,11 @@ func New(reg *Registry, policy Policy, cfg Config) (*Sandbox, error) {
 	}
 	s := &Sandbox{
 		cfg: cfg, reg: reg, policy: policy, eng: eng,
-		sem:     make(chan struct{}, cfg.MaxConcurrent),
-		scripts: newLRU(cfg.MaxCacheBytes),
-		ready:   make(chan *instance, max(cfg.PoolSize, 0)),
-		done:    make(chan struct{}),
+		sem:       make(chan struct{}, cfg.MaxConcurrent),
+		scripts:   newLRU(cfg.MaxCacheBytes),
+		abandoned: map[string]int{},
+		ready:     make(chan *instance, max(cfg.PoolSize, 0)),
+		done:      make(chan struct{}),
 	}
 	// Fail fast if the engine can't start.
 	in, err := eng.newInstance(context.Background())
@@ -241,6 +271,58 @@ func (s *Sandbox) Prepare(code string) (string, error) {
 // CacheStats reports the prepared-script cache's entry count and byte size.
 func (s *Sandbox) CacheStats() (entries, bytes int) { return s.scripts.stats() }
 
+// Stats returns cache and abandoned-run statistics.
+func (s *Sandbox) Stats() Stats {
+	st := Stats{}
+	st.CachedScripts, st.CacheBytes = s.scripts.stats()
+	s.abandonedMu.Lock()
+	defer s.abandonedMu.Unlock()
+	st.Abandoned, st.AbandonedTotal = s.abandonedNow, s.abandonedTotal
+	if len(s.abandoned) > 0 {
+		st.AbandonedByFunction = make(map[string]int, len(s.abandoned))
+		for k, v := range s.abandoned {
+			st.AbandonedByFunction[k] = v
+		}
+	}
+	return st
+}
+
+func (s *Sandbox) maxAbandoned() int {
+	if s.cfg.MaxAbandoned > 0 {
+		return s.cfg.MaxAbandoned
+	}
+	return max(s.cfg.MaxConcurrent, 1)
+}
+
+// overloaded returns a non-empty message while too many runs are stuck.
+func (s *Sandbox) overloaded() string {
+	s.abandonedMu.Lock()
+	defer s.abandonedMu.Unlock()
+	if s.abandonedNow < s.maxAbandoned() {
+		return ""
+	}
+	var parts []string
+	for fn, n := range s.abandoned {
+		parts = append(parts, fmt.Sprintf("%s: %d", fn, n))
+	}
+	sort.Strings(parts)
+	return fmt.Sprintf("sandbox overloaded: %d handler calls haven't returned after their run timed out (%s)",
+		s.abandonedNow, strings.Join(parts, ", "))
+}
+
+func (s *Sandbox) markAbandoned(fn string, delta int) {
+	s.abandonedMu.Lock()
+	defer s.abandonedMu.Unlock()
+	s.abandonedNow += delta
+	s.abandoned[fn] += delta
+	if s.abandoned[fn] <= 0 {
+		delete(s.abandoned, fn)
+	}
+	if delta > 0 {
+		s.abandonedTotal += delta
+	}
+}
+
 // Execute prepares (or reuses) code and runs it once with input.
 func (s *Sandbox) Execute(ctx context.Context, pr Principal, code string, input json.RawMessage) Result {
 	start := time.Now()
@@ -281,8 +363,14 @@ func (s *Sandbox) Run(ctx context.Context, pr Principal, scriptID string, input 
 		return res
 	}
 
+	if msg := s.overloaded(); msg != "" {
+		res.Error = msg
+		return res
+	}
 	select {
 	case s.sem <- struct{}{}:
+		// Freed when Run returns, which is at the deadline at the latest,
+		// even if a handler is still running (see MaxAbandoned).
 		defer func() { <-s.sem }()
 	case <-ctx.Done():
 		res.Error = "sandbox busy: " + ctx.Err().Error()
@@ -299,14 +387,17 @@ func (s *Sandbox) Run(ctx context.Context, pr Principal, scriptID string, input 
 		res.Error = classify(ctx, err)
 		return res
 	}
-	defer func() { go in.close() }() // single use; destroyed in the background
 
-	var logs bytes.Buffer
+	logs := &lockedBuffer{}
 	var calls atomic.Int32
+	var inHandler atomic.Pointer[string] // name of the handler currently running, if any
 	st := &runState{
 		ctx:  ctx,
-		logs: &limitedWriter{buf: &logs, max: s.cfg.MaxOutputBytes},
+		logs: &limitedWriter{buf: logs, max: s.cfg.MaxOutputBytes},
 		call: func(ctx context.Context, name string, payload []byte) ([]byte, error) {
+			if ctx.Err() != nil {
+				return nil, errors.New("execution timed out") // no new handler calls after the deadline
+			}
 			if int(calls.Add(1)) > s.cfg.MaxHostCalls {
 				return nil, fmt.Errorf("host call limit (%d) exceeded", s.cfg.MaxHostCalls)
 			}
@@ -314,36 +405,82 @@ func (s *Sandbox) Run(ctx context.Context, pr Principal, scriptID string, input 
 			if !ok || !perms.Has(fn.Requires) { // re-check: never trust the guest-side api object
 				return nil, errors.New("permission denied: " + name)
 			}
+			inHandler.Store(&name)
+			defer inHandler.Store(nil)
 			return fn.call(ctx, payload)
 		},
 	}
-	defer func() {
-		res.Logs = logs.String()
-		res.HostCalls = int(calls.Load())
+
+	// The script runs in its own goroutine so Run can return at the deadline
+	// even if a handler ignores ctx and keeps running.
+	type outcome struct {
+		out, scriptErr string
+		err            error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		var o outcome
+		defer func() {
+			if r := recover(); r != nil {
+				o = outcome{err: fmt.Errorf("%w: %v", errEngine, r)}
+			}
+			done <- o
+		}()
+		if _, scriptErr, err := in.evalJS(ctx, st, preludeRun(s.reg.allowed(perms), input)); err != nil || scriptErr != "" {
+			o = outcome{err: fmt.Errorf("prelude: %v%s", err, scriptErr)}
+			return
+		}
+		o.out, o.scriptErr, o.err = in.evalJS(ctx, st, js)
 	}()
 
-	if _, scriptErr, err := in.evalJS(ctx, st, preludeRun(s.reg.allowed(perms), input)); err != nil || scriptErr != "" {
-		res.Error = classify(ctx, fmt.Errorf("prelude: %v%s", err, scriptErr))
-		return res
+	var o outcome
+	select {
+	case o = <-done:
+	case <-ctx.Done():
+		grace := time.NewTimer(abandonGrace)
+		select {
+		case o = <-done:
+			grace.Stop()
+		case <-grace.C:
+			// Stuck in a handler that ignores ctx: answer now, clean up when
+			// (if ever) the handler returns.
+			fn := "unknown"
+			if p := inHandler.Load(); p != nil {
+				fn = *p
+			}
+			s.markAbandoned(fn, 1)
+			go func() {
+				<-done
+				in.close()
+				s.markAbandoned(fn, -1)
+			}()
+			res.Logs = logs.String()
+			res.HostCalls = int(calls.Load())
+			res.Error = fmt.Sprintf("execution timed out (handler %s did not return in time; it may still complete)", fn)
+			return res
+		}
 	}
-	out, scriptErr, err := in.evalJS(ctx, st, js)
+	go in.close() // single use; destroyed in the background
+	res.Logs = logs.String()
+	res.HostCalls = int(calls.Load())
+
 	switch {
-	case err != nil:
-		res.Error = classify(ctx, err)
+	case o.err != nil:
+		res.Error = classify(ctx, o.err)
 		return res
-	case scriptErr != "":
-		res.Error = classify(ctx, errors.New(scriptErr))
+	case o.scriptErr != "":
+		res.Error = classify(ctx, errors.New(o.scriptErr))
 		return res
 	}
-	if !json.Valid([]byte(out)) {
+	if !json.Valid([]byte(o.out)) {
 		res.Error = "result is not JSON-serializable"
 		return res
 	}
-	if len(out) > s.cfg.MaxOutputBytes {
+	if len(o.out) > s.cfg.MaxOutputBytes {
 		res.Error = fmt.Sprintf("result exceeds %d bytes", s.cfg.MaxOutputBytes)
 		return res
 	}
-	res.Result = json.RawMessage(out)
+	res.Result = json.RawMessage(o.out)
 	return res
 }
 
@@ -445,13 +582,51 @@ func preludeRun(names []string, input json.RawMessage) string {
 	return "__setup(" + string(j) + ", " + string(in) + ");"
 }
 
+// lockedBuffer is a bytes.Buffer safe for one writer goroutine (the running
+// script) and a concurrent reader (Run returning at the deadline).
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Len() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Len()
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) WriteString(s string) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.WriteString(s)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
 type limitedWriter struct {
-	buf       *bytes.Buffer
+	mu  sync.Mutex
+	buf interface {
+		Len() int
+		Write([]byte) (int, error)
+		WriteString(string) (int, error)
+	}
 	max       int
 	truncated bool
 }
 
 func (w *limitedWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	if room := w.max - w.buf.Len(); room > 0 {
 		if len(p) > room {
 			w.buf.Write(p[:room])

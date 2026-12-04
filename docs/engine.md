@@ -57,6 +57,7 @@ WASI is present only because wasi-libc links against it. The current build impor
 
 - **Instances are never reused.** A new instance is created for every run, mostly ahead of time by the pool.
 - **Timeouts:** every guest call uses the run's context. When it ends, `interrupt()` returns 1, and QuickJS throws an uncatchable `InternalError: interrupted`, which tsbox reports as `execution timed out`. wazero's `WithCloseOnContextDone` is the backstop if the guest is stuck outside the interpreter.
+- **Stuck handlers:** the interrupt can't fire while a Go handler is running. tsbox runs the guest in its own goroutine and answers the caller at the deadline anyway. If the handler is still running 50 ms later, the run is abandoned and counted against `MaxAbandoned`, and its instance is closed when the handler returns.
 - **Memory:** wazero caps linear memory at `Config.MemoryLimit`, and the QuickJS heap limit is `MemoryLimit − 8 MiB` (at least half of it), leaving room for the 4 MiB C stack and allocator overhead. QuickJS-ng makes `out of memory` uncatchable.
 - **Engine failures** (a wasm trap, or an instance closed mid-call) are reported as errors, and the instance is thrown away like any other.
 

@@ -136,7 +136,8 @@ For comparison, the previous prebuilt-engine binding measured 1.75 ms (p50) for 
 
 | Limit | Enforced by |
 |---|---|
-| Wall-clock timeout, including host calls | `context.WithTimeout`. The engine's interrupt check stops the script cleanly, and wazero closes the instance if it doesn't stop |
+| Wall-clock timeout, including host calls | `context.WithTimeout`. The engine's interrupt check stops the script cleanly, and wazero closes the instance if it doesn't stop. The run executes in its own goroutine, so the caller is answered at the deadline even while a Go handler is still running |
+| Handlers that ignore `ctx` | Can't be stopped (Go can't kill goroutines). After a 50 ms grace period, the run is **abandoned**: it frees its concurrency slot and is counted per function. At `MaxAbandoned`, new runs fail fast with `sandbox overloaded`. The instance is closed when the handler finally returns |
 | Memory | wazero's per-instance memory cap, with QuickJS's heap limit just below it |
 | Stack depth | QuickJS's stack limit (the engine is linked with a 4 MiB stack) |
 | Host calls per run | Counter in the bridge function |
@@ -153,6 +154,7 @@ For comparison, the previous prebuilt-engine binding measured 1.75 ms (p50) for 
 - **CPU fairness.** The timeout is wall-clock time, not CPU time. Use `MaxConcurrent` and per-user rate limiting in front of the handler.
 - **Side channels.** The real clock is visible to scripts unless `Config.Now` freezes it, and `performance.now()` always measures elapsed time. This is low risk for an interpreter in WebAssembly, but not eliminated.
 - **Your handlers.** A handler that does something dangerous with its input is a hole tsbox can't close. Validate inputs and check permissions per record (see [permissions.md](permissions.md)).
+- **Handlers that never return.** tsbox answers callers at the deadline and bounds how many stuck runs may pile up (`MaxAbandoned`), but the stuck goroutine and whatever it holds stay until the handler returns. Handlers must pass `ctx` to their I/O, and write handlers should be idempotent, because a timed-out run's write may still complete.
 
 ## Future work
 

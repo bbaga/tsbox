@@ -493,3 +493,140 @@ func TestHandlerContextInheritsCallerValues(t *testing.T) {
 		t.Fatalf("%+v", r)
 	}
 }
+
+// ---- Handlers that outlive the deadline ----
+
+// hangSandbox registers "hang" (blocks until released, ignoring ctx),
+// "polite" (returns when ctx is done) and "fast".
+func hangSandbox(t *testing.T, mutate func(*Config)) (*Sandbox, Principal) {
+	t.Helper()
+	release := make(chan struct{})
+	reg := NewRegistry()
+	Register(reg, Spec{Name: "hang", Requires: "x:read"}, func(ctx context.Context, in struct{}) (int, error) {
+		<-release // deliberately ignores ctx
+		return 1, nil
+	})
+	Register(reg, Spec{Name: "polite", Requires: "x:read"}, func(ctx context.Context, in struct{}) (int, error) {
+		<-ctx.Done()
+		return 0, ctx.Err()
+	})
+	Register(reg, Spec{Name: "fast", Requires: "x:read"}, func(ctx context.Context, in struct{}) (int, error) { return 2, nil })
+	cfg := DefaultConfig()
+	cfg.Timeout = 300 * time.Millisecond
+	if mutate != nil {
+		mutate(&cfg)
+	}
+	sb, err := New(reg, Policy{"r": {"x:read"}}, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		close(release)
+		waitAbandoned(t, sb, 0)
+		sb.Close()
+	})
+	return sb, Principal{ID: "u", Roles: []string{"r"}}
+}
+
+func waitAbandoned(t *testing.T, sb *Sandbox, want int) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for sb.Stats().Abandoned != want {
+		if time.Now().After(deadline) {
+			t.Fatalf("abandoned = %d, want %d", sb.Stats().Abandoned, want)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestTimeoutReturnsWhileHandlerHangs(t *testing.T) {
+	sb, p := hangSandbox(t, nil)
+	start := time.Now()
+	r := sb.Execute(context.Background(), p, `console.log("before"); return await api.hang({})`, nil)
+	elapsed := time.Since(start)
+	if elapsed > time.Second {
+		t.Fatalf("run held for %v by a hanging handler (timeout 300ms)", elapsed)
+	}
+	if !strings.HasPrefix(r.Error, "execution timed out") || !strings.Contains(r.Error, "handler hang") || r.Logs != "before\n" {
+		t.Fatalf("got %+v", r)
+	}
+	st := sb.Stats()
+	if st.Abandoned != 1 || st.AbandonedByFunction["hang"] != 1 || st.AbandonedTotal != 1 {
+		t.Fatalf("stats: %+v", st)
+	}
+}
+
+func TestStuckHandlersDontBlockOtherRuns(t *testing.T) {
+	sb, p := hangSandbox(t, func(c *Config) { c.MaxConcurrent = 2; c.MaxAbandoned = 4 })
+	var wg sync.WaitGroup
+	for range 2 { // as many stuck runs as there are concurrency slots
+		wg.Add(1)
+		go func() { defer wg.Done(); sb.Execute(context.Background(), p, `return await api.hang({})`, nil) }()
+	}
+	wg.Wait()
+	waitAbandoned(t, sb, 2)
+	start := time.Now()
+	r := sb.Execute(context.Background(), p, `return await api.fast({})`, nil)
+	if string(r.Result) != "2" || time.Since(start) > 200*time.Millisecond {
+		t.Fatalf("fast run blocked by stuck handlers: %+v after %v", r, time.Since(start))
+	}
+}
+
+func TestFailFastWhenTooManyAbandoned(t *testing.T) {
+	sb, p := hangSandbox(t, func(c *Config) { c.MaxAbandoned = 1 })
+	sb.Execute(context.Background(), p, `return await api.hang({})`, nil)
+	waitAbandoned(t, sb, 1)
+
+	start := time.Now()
+	r := sb.Execute(context.Background(), p, `return await api.fast({})`, nil)
+	if !strings.HasPrefix(r.Error, "sandbox overloaded: 1 handler calls") || !strings.Contains(r.Error, "hang: 1") {
+		t.Fatalf("expected fail-fast overload error, got %+v", r)
+	}
+	if time.Since(start) > 50*time.Millisecond {
+		t.Fatalf("overloaded run wasn't rejected fast: %v", time.Since(start))
+	}
+	if !strings.Contains(sb.Declarations(p), "fast(") {
+		t.Fatal("declarations should still work while overloaded")
+	}
+}
+
+func TestRecoversWhenStuckHandlerReturns(t *testing.T) {
+	release := make(chan struct{})
+	reg := NewRegistry()
+	Register(reg, Spec{Name: "hang", Requires: "x:read"}, func(ctx context.Context, in struct{}) (int, error) { <-release; return 1, nil })
+	Register(reg, Spec{Name: "fast", Requires: "x:read"}, func(ctx context.Context, in struct{}) (int, error) { return 2, nil })
+	cfg := DefaultConfig()
+	cfg.Timeout = 200 * time.Millisecond
+	cfg.MaxAbandoned = 1
+	sb, err := New(reg, Policy{"r": {"x:read"}}, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sb.Close()
+	p := Principal{ID: "u", Roles: []string{"r"}}
+
+	sb.Execute(context.Background(), p, `return await api.hang({})`, nil)
+	if r := sb.Execute(context.Background(), p, `return await api.fast({})`, nil); !strings.HasPrefix(r.Error, "sandbox overloaded") {
+		t.Fatalf("expected overload, got %+v", r)
+	}
+	close(release) // the stuck handler finally returns; its late result is discarded
+	waitAbandoned(t, sb, 0)
+	if r := sb.Execute(context.Background(), p, `return await api.fast({})`, nil); string(r.Result) != "2" {
+		t.Fatalf("not recovered: %+v", r)
+	}
+	if st := sb.Stats(); st.AbandonedTotal != 1 || len(st.AbandonedByFunction) != 0 {
+		t.Fatalf("stats after recovery: %+v", st)
+	}
+}
+
+func TestHandlerRespectingContextIsNotAbandoned(t *testing.T) {
+	sb, p := hangSandbox(t, nil)
+	start := time.Now()
+	r := sb.Execute(context.Background(), p, `return await api.polite({})`, nil)
+	if r.Error != "execution timed out" || time.Since(start) > time.Second {
+		t.Fatalf("got %+v after %v", r, time.Since(start))
+	}
+	if st := sb.Stats(); st.AbandonedTotal != 0 {
+		t.Fatalf("a ctx-respecting handler was counted as abandoned: %+v", st)
+	}
+}

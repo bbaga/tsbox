@@ -180,7 +180,7 @@ Paths are relative to the mount prefix.
 | `POST /execute` | `{"code": "...", "input": any}` | `Result`. One request, on demand (code is cached by hash) |
 | `POST /scripts` | `{"code": "..."}` | `{"scriptId": "..."}`. Register once… |
 | `POST /scripts/{id}/run` | `{"input": any}` | `Result`. …run many times with new input |
-| `GET /stats` | | `{"cachedScripts", "cacheBytes"}` |
+| `GET /stats` | | Cache size and abandoned-run counts (`tsbox.Stats`) |
 
 ```json
 {"scriptId":"fa42…","result":"Tomato soup","logs":"…","hostCalls":1,"durationMs":1.4}
@@ -200,7 +200,8 @@ When a script fails (exception, timeout, permission denied, bad input), the resp
 | Field | Default | |
 |---|---|---|
 | `Engine` / `EnginePath` / `EngineSHA256` | from `TSBOX_ENGINE_PATH` / `TSBOX_ENGINE_SHA256`, else the official hash | See [Installing the engine](#installing-the-engine) |
-| `Timeout` | 5s | Wall clock per run, including host calls. Scripts are stopped with an uncatchable interrupt. Caller cancellation also stops the run |
+| `Timeout` | 5s | Wall clock per run, including API calls. Scripts are stopped with an uncatchable interrupt, and the caller always gets an answer at the deadline. A handler that ignores its `ctx` can't be stopped (Go has no way to kill a goroutine), so its run is *abandoned*: see `MaxAbandoned`. Caller cancellation also stops the run |
+| `MaxAbandoned` | = `MaxConcurrent` | How many runs may be stuck in handlers that didn't return by the deadline. Abandoned runs free their concurrency slot. At the limit, new runs fail fast with `sandbox overloaded: …` naming the stuck functions. `Stats()` reports the counts |
 | `MemoryLimit` | 64 MiB | Hard cap on each sandbox's memory (minimum 16 MiB). The JS heap limit is set just below it, so scripts end with a clean, uncatchable "out of memory" error |
 | `MaxStackSize` | 1 MiB | JS stack (at most 3 MiB). Deep recursion raises a catchable error |
 | `Now` | real time | Clock seen by scripts. `tsbox.FixedClock(t)` makes `Date` deterministic |
@@ -211,7 +212,7 @@ When a script fails (exception, timeout, permission denied, bad input), the resp
 | `PoolSize` | 8 | Sandboxes created ahead of time. Each is used once, then destroyed |
 | `MaxCacheBytes` | 32 MiB | In-memory budget for transpiled scripts; least recently used evicted first |
 
-Worst-case memory is about `MaxCacheBytes + (PoolSize + MaxConcurrent) × MemoryLimit`. Nothing is written to disk.
+Worst-case memory is about `MaxCacheBytes + (PoolSize + MaxConcurrent + MaxAbandoned) × MemoryLimit`, plus whatever stuck handlers hold. Nothing is written to disk.
 
 ## Security model
 
@@ -224,6 +225,7 @@ From the inside out:
 For hostile code at scale, also run the service in a separate process or container with seccomp or gVisor and no outbound network. That protects against bugs in the runtime itself.
 
 ### Known limitations
+- Handlers must respect their `ctx`. One that doesn't can't be stopped. Its run times out on schedule but is counted as abandoned until the handler returns, and its side effects may still complete after the caller was told the run timed out.
 - The timeout is wall-clock time, not a CPU budget.
 - TypeScript isn't type-checked, and error line numbers refer to the transpiled code.
 

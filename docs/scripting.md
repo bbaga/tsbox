@@ -59,7 +59,7 @@ const recipe = await api.getRecipe({ id: "r1" });
 
 | Limit | Default | What happens |
 |---|---|---|
-| Wall-clock time (including API calls) | 5 s | The run stops with `execution timed out`. It **can't be caught**: `try/catch` and promise chains don't prevent it |
+| Wall-clock time (including API calls) | 5 s | The run stops with `execution timed out`. It **can't be caught**: `try/catch` and promise chains don't prevent it. If an API call is still running at the deadline, the run ends anyway, but that call may still complete on the service |
 | Memory | 64 MiB | `out of memory`. It **can't be caught** either. Release large data you no longer need |
 | Call stack | 1 MiB | `RangeError: Maximum call stack size exceeded` (catchable) |
 | API calls | 100 per run | Further calls reject with `host call limit (100) exceeded` |
@@ -82,7 +82,8 @@ The response's `error` field contains one of these:
 | `Error: … ` with a stack trace | Your script threw, or an `api` call failed and you didn't catch it. Stack line numbers refer to the transpiled script and include a few internal frames |
 | `TypeError: not a function` | You called an `api` function that doesn't exist for your role, or misspelled it |
 | `invalid input for X: …` | Wrong or unknown argument fields for `api.X` |
-| `execution timed out` | Took longer than the time limit |
+| `execution timed out` | Took longer than the time limit. If it adds `(handler X did not return in time; it may still complete)`, the service's `api.X` was still running, and its effect may still happen. Check before retrying a write |
+| `sandbox overloaded: …` | The service is refusing new runs because too many earlier ones are stuck in a slow `api` function. Retry later |
 | `out of memory` | Used more than the memory limit |
 | `host call limit (N) exceeded` | Too many `api` calls in one run |
 | `result is not JSON-serializable` | The returned value can't be converted to JSON |
