@@ -62,7 +62,11 @@ func (g *tsGen) typeOf(t reflect.Type) string {
 		if t.Elem().Kind() == reflect.Uint8 {
 			return "string /* base64 */"
 		}
-		return g.typeOf(t.Elem()) + "[]"
+		elem := g.typeOf(t.Elem())
+		if strings.Contains(elem, "|") || strings.Contains(elem, "/*") {
+			elem = "(" + elem + ")"
+		}
+		return elem + "[]"
 	case reflect.Map:
 		return "Record<string, " + g.typeOf(t.Elem()) + ">"
 	case reflect.Struct:

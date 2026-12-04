@@ -1,17 +1,115 @@
 # tsbox
 
+[![CI](https://github.com/bbaga/tsbox/actions/workflows/ci.yml/badge.svg)](https://github.com/bbaga/tsbox/actions/workflows/ci.yml)
+[![Go Reference](https://pkg.go.dev/badge/github.com/bbaga/tsbox.svg)](https://pkg.go.dev/github.com/bbaga/tsbox)
+
 Run untrusted TypeScript inside your Go service, in a hardened per-request sandbox, against an API you define. It follows the idea behind Cloudflare's *Code Mode*: instead of exposing many tools, you give a caller (often an LLM) TypeScript declarations for your API and one endpoint that runs code. The code can call your API and nothing else.
 
-- **Pure Go, no cgo.** QuickJS is compiled to WebAssembly and run with [wazero](https://wazero.io), and TypeScript is transpiled in-process by [esbuild](https://esbuild.github.io).
+- **Pure Go, no cgo, no binaries in the module.** Scripts run in a small JavaScript engine (QuickJS-ng compiled to WebAssembly) on [wazero](https://wazero.io), and TypeScript is transpiled in-process by [esbuild](https://esbuild.github.io). The engine file is installed separately and verified by hash (see [Installing the engine](#installing-the-engine)).
 - **Capability-based.** The sandbox has no network, no filesystem, no environment variables and no Node APIs. It can only call the Go functions you register, and those keep any credentials to themselves.
 - **Role-based access.** Each function requires a permission and roles grant permissions. Callers only see, and can only call, what their roles allow.
-- **Fast.** Runs take about 1–2 ms, because single-use sandboxes are created ahead of time in a pool and transpiled scripts are cached by content hash.
+- **Fast.** An HTTP round trip takes about 1 ms (p50), because single-use engine instances are created ahead of time in a pool and transpiled scripts are cached by content hash.
+
+## Documentation
+
+- **[Onboarding](docs/onboarding.md):** integrate tsbox into a service step by step: install the engine, register functions, mount endpoints, connect an LLM, tune, test, and a production checklist.
+- **[Permissions](docs/permissions.md):** roles and permissions, granting whole groups or single functions, per-record and field-level control, databases through pre-registered functions, and testing your access model.
+- **[Script reference](docs/scripting.md):** what scripts can use, limits, every error message, and tips for LLM prompts.
+- **[Design and tool choices](docs/design.md):** why code instead of tool calls, why TypeScript, why WebAssembly, wazero, QuickJS-ng and esbuild, alternatives considered, the threat model, and performance.
+- **[The engine](docs/engine.md):** its host interface, how runs work, building, reproducibility, hash pinning, upgrades and releases.
+- **[Comparison with Cloudflare](docs/comparison.md):** tsbox and Cloudflare's Code Mode stack side by side.
+
+Also: [CHANGELOG](CHANGELOG.md) · [Security policy](SECURITY.md) · [Go reference](https://pkg.go.dev/github.com/bbaga/tsbox)
 
 ## Install
 
 ```sh
 go get github.com/bbaga/tsbox
 ```
+
+The Go module contains only source code. The JavaScript engine is a separate file you install next to your service, as described below.
+
+## Installing the engine
+
+tsbox runs scripts in `tsbox-engine.wasm`: QuickJS-ng plus a small C wrapper ([`engine/`](engine/)), compiled to WebAssembly. It's about 1 MB, and each tsbox release names the exact engine build it expects (`tsbox.EngineVersion`) and pins its SHA-256 (`tsbox.EngineSHA256`). **tsbox refuses to start with any other file**, so a swapped or corrupted engine is caught at startup.
+
+### 1. Get the engine
+
+**Download it** from the [GitHub release](https://github.com/bbaga/tsbox/releases) matching your tsbox version, and verify it:
+
+```sh
+TSBOX_VERSION=v0.2.0   # the tsbox version in your go.mod
+curl -fsSLO https://github.com/bbaga/tsbox/releases/download/$TSBOX_VERSION/tsbox-engine.wasm
+curl -fsSLO https://github.com/bbaga/tsbox/releases/download/$TSBOX_VERSION/tsbox-engine.wasm.sha256
+sha256sum -c tsbox-engine.wasm.sha256        # macOS: shasum -a 256 -c tsbox-engine.wasm.sha256
+```
+
+**Or fetch it in your Dockerfile**, with the version as a build argument:
+
+```dockerfile
+FROM alpine:3 AS tsbox-engine
+ARG TSBOX_VERSION                # required: the tsbox version in go.mod, e.g. v0.2.0
+ARG TSBOX_ENGINE_SHA256=""       # optional: also verify the download at build time
+RUN test -n "$TSBOX_VERSION" || { echo "set --build-arg TSBOX_VERSION" >&2; exit 1; } \
+ && apk add --no-cache curl \
+ && curl -fsSL -o /engine.wasm \
+      "https://github.com/bbaga/tsbox/releases/download/${TSBOX_VERSION}/tsbox-engine.wasm" \
+ && if [ -n "$TSBOX_ENGINE_SHA256" ]; then echo "$TSBOX_ENGINE_SHA256  /engine.wasm" | sha256sum -c -; fi
+
+FROM your-runtime-image
+# … your service …
+COPY --from=tsbox-engine /engine.wasm /opt/tsbox/engine.wasm
+ENV TSBOX_ENGINE_PATH=/opt/tsbox/engine.wasm
+```
+
+Take the version from your `go.mod`, so nothing in the Dockerfile changes when you upgrade tsbox:
+
+```sh
+docker build --build-arg TSBOX_VERSION="$(go list -m -f '{{.Version}}' github.com/bbaga/tsbox)" .
+```
+
+You don't need to hardcode the hash anywhere. At start-up, tsbox checks the file against the `EngineSHA256` built into the exact version you compiled with, and refuses to run a mismatched or tampered engine. Pass `TSBOX_ENGINE_SHA256` only if you want a mismatch to fail the build instead of the deploy.
+
+**Or build it from source.** The build downloads a pinned wasi-sdk and pinned QuickJS-ng source, verifies both checksums, and compiles. It runs on Linux and macOS and needs `bash`, `curl`, `tar` and `unzip`, but no Docker:
+
+```sh
+git clone https://github.com/bbaga/tsbox && cd tsbox
+git checkout v0.2.0
+make engine          # → engine/build/tsbox-engine.wasm
+make engine-hash     # should print tsbox.EngineSHA256 for this version
+```
+
+### 2. Point tsbox at it
+
+Use one of these, in order of precedence:
+
+| Option | Example |
+|---|---|
+| `Config.Engine` (bytes) | `cfg.Engine = engineBytes` (for example from your own `//go:embed`) |
+| `Config.EnginePath` | `cfg.EnginePath = "/opt/tsbox/engine.wasm"` |
+| `TSBOX_ENGINE_PATH` environment variable | `TSBOX_ENGINE_PATH=/opt/tsbox/engine.wasm ./my-service` |
+
+```go
+cfg := tsbox.DefaultConfig()
+cfg.EnginePath = "/opt/tsbox/engine.wasm" // or leave empty and set TSBOX_ENGINE_PATH
+sb, err := tsbox.New(reg, policy, cfg)
+if err != nil {
+	log.Fatal(err) // explains what's missing or which hash didn't match
+}
+```
+
+### Using your own engine build
+
+If you modify `engine/` or build with other flags, tell tsbox which hash to trust with `Config.EngineSHA256` or `TSBOX_ENGINE_SHA256`. The engine is still verified, just against your hash instead of the official one.
+
+### Troubleshooting
+
+| Error from `tsbox.New` | Fix |
+|---|---|
+| `no engine configured` | Set `Config.EnginePath`, `Config.Engine` or `TSBOX_ENGINE_PATH` |
+| `reading engine from …: no such file` | The path is wrong inside the container or host |
+| `engine … has sha256 X, want Y` | The file is from a different tsbox version, corrupted, or your own build. Download the matching release, or set `EngineSHA256` for your own build |
+| `engine does not export tsbox_init` | That isn't a tsbox engine (for example a plain QuickJS build) |
 
 ## Quick start
 
@@ -70,7 +168,7 @@ console.log(`priced ${prices.length} ingredients`);   // captured into "logs"
 return { name: recipe.name, total: prices.reduce((s, p) => s + p.pricePerKg, 0) };
 ```
 
-Imports aren't allowed. Types are stripped but not checked.
+Imports aren't allowed, and there are no timers, network, files or environment. Types are stripped but not checked. The [script reference](docs/scripting.md) lists everything that's available, the limits, and every error message.
 
 ## HTTP endpoints
 
@@ -101,9 +199,11 @@ When a script fails (exception, timeout, permission denied, bad input), the resp
 
 | Field | Default | |
 |---|---|---|
-| `Timeout` | 5s | Wall clock per run, including host calls. Caller cancellation also stops the run |
-| `MemoryLimit` | 64 MiB | Hard cap on the sandbox's WebAssembly memory |
-| `MaxStackSize` | 1 MiB | QuickJS stack |
+| `Engine` / `EnginePath` / `EngineSHA256` | from `TSBOX_ENGINE_PATH` / `TSBOX_ENGINE_SHA256`, else the official hash | See [Installing the engine](#installing-the-engine) |
+| `Timeout` | 5s | Wall clock per run, including host calls. Scripts are stopped with an uncatchable interrupt. Caller cancellation also stops the run |
+| `MemoryLimit` | 64 MiB | Hard cap on each sandbox's memory (minimum 16 MiB). The JS heap limit is set just below it, so scripts end with a clean, uncatchable "out of memory" error |
+| `MaxStackSize` | 1 MiB | JS stack (at most 3 MiB). Deep recursion raises a catchable error |
+| `Now` | real time | Clock seen by scripts. `tsbox.FixedClock(t)` makes `Date` deterministic |
 | `MaxCodeBytes` / `MaxInputBytes` | 64 KiB | |
 | `MaxOutputBytes` | 256 KiB | Separate caps for logs and for the result |
 | `MaxHostCalls` | 100 | API calls per run |
@@ -117,20 +217,36 @@ Worst-case memory is about `MaxCacheBytes + (PoolSize + MaxConcurrent) × Memory
 
 From the inside out:
 1. **API:** a frozen `api` object holding only the caller's permitted functions. Calls cross the boundary as JSON (unknown fields rejected), and the host checks the permission again on every call.
-2. **QuickJS:** stack cap, and output captured into bounded buffers.
-3. **WebAssembly:** the guest can only touch its own memory, whose maximum size is patched into the module. No sockets, no environment variables, and the only filesystem is an empty, read-only directory.
-4. **Lifecycle:** a never-used sandbox for every run, destroyed afterwards. Timeouts kill the WebAssembly instance immediately. Size, call and concurrency limits apply.
+2. **Engine:** QuickJS-ng built without its system library, so there are no `std`/`os` modules, no module loader, no timers, no files, no network and no environment. It has a heap limit, a stack limit, and an interrupt check that stops scripts cleanly on timeout.
+3. **WebAssembly:** the guest can only touch its own memory, capped by the runtime. The engine may import only tsbox's own functions and WASI, and tsbox grants WASI nothing (checked when the engine loads).
+4. **Lifecycle:** a never-used engine instance for every run, destroyed afterwards. Size, call and concurrency limits apply.
 
 For hostile code at scale, also run the service in a separate process or container with seccomp or gVisor and no outbound network. That protects against bugs in the runtime itself.
 
 ### Known limitations
-- `qjs.wasm` is vendored from `github.com/fastschema/qjs` v0.0.6. That build still includes QuickJS's `qjs:std`/`qjs:os` modules, which are harmless here (empty read-only directory, no exec or network, covered by tests). A custom build without them is recommended.
-- Workarounds for upstream bugs: the QuickJS `MemoryLimit` option doesn't work, so the cap is enforced in WebAssembly, and `Value.JSONStringify` corrupts short strings, so results are serialized inside the sandbox.
-- The timeout is wall-clock time, not CPU time. TypeScript isn't type-checked. Error line numbers refer to the transpiled code.
+- The timeout is wall-clock time, not a CPU budget.
+- TypeScript isn't type-checked, and error line numbers refer to the transpiled code.
 
 ## Development
 
-```sh
-go test -race ./...
-go test -run '^$' -bench . .
-```
+Tests are split by a build tag:
+
+| Command | Runs |
+|---|---|
+| `make test-unit` (`go test ./...`) | Unit tests: pure Go logic (cache, roles, declaration generation, engine loading and verification, transpile). No engine needed. Takes seconds |
+| `make test-e2e` | Builds the engine if needed, then runs the end-to-end tests (`-tags e2e`): TypeScript executed in the sandbox (containment, limits, roles, caching, concurrency), the HTTP handler, and the example service built and driven over real HTTP |
+| `make engine` / `make engine-hash` | Build the engine from pinned sources, and print its hash |
+| `make lint` | gofmt, `go mod tidy`, `go vet` and staticcheck (both tag sets), govulncheck |
+| `make bench` | Benchmarks |
+
+CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs on every push to `main` and every pull request:
+- lint, including a check that no binary files are committed
+- unit tests on Linux and macOS × Go 1.24 (minimum) and stable
+- engine builds on Linux and macOS, with a reproducibility comparison and a check against the pinned hash
+- then e2e tests on Linux × both Go versions against the built engine, plus a benchmark smoke run
+
+### Releasing
+
+1. Run `make engine-hash` on Linux (the canonical build host) and set `EngineSHA256` in [`engine.go`](engine.go) to the result. Bump `EngineVersion` if `engine/` changed.
+2. Commit and tag (`git tag v0.2.0 && git push --tags`).
+3. [`release.yml`](.github/workflows/release.yml) rebuilds the engine, refuses to publish if the hash doesn't match the pinned one, and attaches `tsbox-engine.wasm` and its `.sha256` to the GitHub release.

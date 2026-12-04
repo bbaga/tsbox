@@ -52,6 +52,12 @@ func (s PermissionSet) Has(want Permission) bool {
 
 type principalKey struct{}
 
+// WithPrincipal returns a context carrying p, as the sandbox passes to host
+// functions. Useful for unit-testing handlers directly.
+func WithPrincipal(ctx context.Context, p Principal) context.Context {
+	return context.WithValue(ctx, principalKey{}, p)
+}
+
 // PrincipalFrom returns the principal of the execution calling a host function.
 func PrincipalFrom(ctx context.Context) (Principal, bool) {
 	p, ok := ctx.Value(principalKey{}).(Principal)
